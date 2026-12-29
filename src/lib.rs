@@ -1,27 +1,34 @@
-//! Easily create axum::http::Response's from Enums!
-//! MSRV: 1.65.0
+//! Easily create `axum::http::Response`'s from Enums!
+//!
+//! Works with axum 0.7 and 0.8. MSRV: 1.71
 //!
 //! # Example Usage
-//! ```
+//! ```rust
 //! #[derive(axum_enum_response::EnumIntoResponse)]
 //! enum ErrorResponse {
-//!    #[status_code(UNAUTHORIZED)]
-//!    Unauthorized, // 401, empty body
-//!    #[status_code(OK)]
-//!    #[body("hello"=>"world")]
-//!    Ok, // 200, body = {"hello": "world"}
-//!    #[status_code(FORBIDDEN)]
-//!    #[body("mew")]
-//!    Forbidden, // 403, body = {"error": "mew"}
-//!    #[status_code(INTERNAL_SERVER_ERROR)]
-//!	   FromUtf8Error(#[from] FromUtf8Error), // 500, body = {"error": FromUtf8Error::to_string()}
-//!    #[status_code(INTERNAL_SERVER_ERROR)]
-//!    InternalServerError(#[key("awwa")] String), // 500, body = {"awwa": STRING}
+//!     #[status_code(UNAUTHORIZED)]
+//!     Unauthorized, // 401, empty body
+//!     #[status_code(OK)]
+//!     #[body("hello" => "world")]
+//!     Ok, // 200, body = {"hello": "world"}
+//!     #[status_code(403)]
+//!     #[body("mew")]
+//!     Forbidden, // 403, body = {"error": "mew"}
+//!     #[status_code(BAD_REQUEST)]
+//!     NotUtf8(#[from] std::string::FromUtf8Error), // 400, body = {"error": FromUtf8Error::to_string()}
+//!     #[status_code(INTERNAL_SERVER_ERROR)]
+//!     #[body("something went wrong")]
+//!     Io(#[from] std::io::Error), // 500, body = {"error": "something went wrong"}
+//!     #[status_code(INTERNAL_SERVER_ERROR)]
+//!     InternalServerError(#[key("awwa")] String), // 500, body = {"awwa": STRING}
 //! }
 //! ```
 //!
+//! `#[from]` shows the text of the error to whoever made the request. For errors that aren't meant for them, such as those of a
+//! database, add a `#[body]`: it replaces the text.
+//!
 //! You can also use any struct that implements `serde::Serialize` as a field like this:
-//! ```no_run
+//! ```rust
 //! #[derive(serde::Serialize)]
 //! struct SomeData {
 //!     meow: String,
@@ -33,14 +40,14 @@
 //!     BadRequest(SomeData), // 400, body = {"meow": STRING}
 //! }
 //! ```
-//!
 
 #![warn(clippy::pedantic)]
 
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{
-	parse::Parse, parse_macro_input, Attribute, Data, DeriveInput, Error, Ident, LitStr, Meta, Result, Token, Type,
+	parse::{Parse, ParseStream},
+	parse_macro_input, Attribute, Data, DeriveInput, Error, Ident, LitInt, LitStr, Meta, Result, Token, Type, Variant,
 };
 
 type TokenStream2 = proc_macro2::TokenStream;
@@ -62,81 +69,97 @@ fn impl_enum_into_response(input: DeriveInput) -> Result<TokenStream> {
 			"You may only use 'EnumIntoResponse' on enums",
 		));
 	};
+	let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
-	let (match_branches, impls) = data_enum.variants.into_iter().map(|variant| {
-		let ident = &variant.ident;
-		let field_attributes = parse_field_attributes(&variant.fields)?;
-		let VariantAttributes { status_code, body } = parse_attributes(ident, &variant.attrs)?;
+	let (match_branches, from_impls): (Vec<_>, Vec<_>) = data_enum
+		.variants
+		.iter()
+		.map(|variant| {
+			let ident = &variant.ident;
+			let field = parse_field_attributes(&variant.fields)?;
+			let VariantAttributes { status_code, body } = parse_attributes(ident, &variant.attrs)?;
 
-		let match_branches = if let Some(FieldAttributes { key, from_ty }) = &field_attributes {
-			if from_ty.is_some() {
-				if let Some(key) = key {
-					quote! {
-						#enum_name::#ident(v) => (::axum::http::StatusCode::#status_code, Some(::axum::Json(::std::collections::HashMap::from([(#key, v.to_string())])).into_response())),
-					}
-				} else {
-					quote! {
-						#enum_name::#ident(v) => (::axum::http::StatusCode::#status_code, Some(::axum::Json(::std::collections::HashMap::from([("error", v.to_string())])).into_response())),
-					}
-				}
-			} else if let Some(key) = key {
+			let match_branch = match_branch(variant, &status_code, field.as_ref(), body.as_ref())?;
+			let from_impl = field.and_then(|field| field.from_ty).map(|ty| {
 				quote! {
-					#enum_name::#ident(v) => (::axum::http::StatusCode::#status_code, Some(::axum::Json(::std::collections::HashMap::from([(#key, v)])).into_response())),
+					impl #impl_generics ::core::convert::From<#ty> for #enum_name #ty_generics #where_clause {
+						fn from(value: #ty) -> Self {
+							Self::#ident(value)
+						}
+					}
 				}
-			} else {
-				quote! {
-					#enum_name::#ident(v) => (::axum::http::StatusCode::#status_code, Some(::axum::Json(v).into_response())),
-				}
-			}
-		} else if let Some(BodyAttribute { key, value }) = body {
-			let key = key.unwrap_or_else(|| "error".to_string());
-			quote! {
-				#enum_name::#ident => (::axum::http::StatusCode::#status_code, Some(::axum::Json(::std::collections::HashMap::from([(#key, #value)])).into_response())),
-			}
-		} else {
-			quote! {
-				#enum_name::#ident => (::axum::http::StatusCode::#status_code, None),
-			}
-		};
+			});
 
-		Result::Ok((match_branches, if let Some(FieldAttributes { from_ty: Some(ty), .. }) = field_attributes {
-			Some(quote! {
-			impl From<#ty> for #enum_name {
-				fn from(value: #ty) -> Self {
-					Self::#ident(value)
-				}
-			}
-			})
-		} else {
-			None
-		}))
-	}).collect::<Result<(Vec<_>, Vec<_>)>>()?;
+			Ok((match_branch, from_impl))
+		})
+		.collect::<Result<Vec<_>>>()?
+		.into_iter()
+		.unzip();
 
 	let output = quote! {
-		impl ::axum::response::IntoResponse for #enum_name {
+		impl #impl_generics ::axum::response::IntoResponse for #enum_name #ty_generics #where_clause {
 			fn into_response(self) -> ::axum::response::Response {
-				let (status_code, body): (::axum::http::StatusCode, Option<::axum::response::Response>) = match self {
+				match self {
 					#( #match_branches )*
-				};
-
-				let Some(body) = body else {
-					return status_code.into_response();
-				};
-
-				(status_code, body).into_response()
+				}
 			}
 		}
 
-		impl ::core::convert::From<#enum_name> for ::axum::response::Response {
-			fn from(value: #enum_name) -> ::axum::response::Response {
+		impl #impl_generics ::core::convert::From<#enum_name #ty_generics> for ::axum::response::Response #where_clause {
+			fn from(value: #enum_name #ty_generics) -> ::axum::response::Response {
 				::axum::response::IntoResponse::into_response(value)
 			}
 		}
 
-		#( #impls )*
+		#( #from_impls )*
 	};
 
 	Ok(output.into())
+}
+
+/// What a variant answers. A `#[body]` wins over whatever the field holds.
+fn match_branch(
+	variant: &Variant,
+	status_code: &TokenStream2,
+	field: Option<&FieldAttributes>,
+	body: Option<&BodyAttribute>,
+) -> Result<TokenStream2> {
+	let ident = &variant.ident;
+	let json = |key: &TokenStream2, value: &TokenStream2| {
+		quote! { ::axum::Json(::std::collections::HashMap::from([(#key, #value)])) }
+	};
+	let error_key = quote! { "error" };
+	let fixed = body.map(|BodyAttribute { key, value }| {
+		let key = key.as_ref().map_or_else(|| error_key.clone(), |key| quote! { #key });
+		json(&key, &quote! { #value })
+	});
+
+	let (pattern, body) = match (field, fixed) {
+		(Some(FieldAttributes { key: Some(_), .. }), Some(_)) => {
+			return Err(Error::new_spanned(
+				variant,
+				"'body' replaces the field in the response, so 'key' does nothing. Remove one of them.",
+			));
+		}
+		// Binding the field keeps rustc from calling it unused.
+		(Some(_), Some(fixed)) => (quote! { Self::#ident(_value) }, Some(fixed)),
+		(Some(FieldAttributes { key, from_ty: Some(_) }), None) => (
+			quote! { Self::#ident(value) },
+			Some(json(
+				key.as_ref().unwrap_or(&error_key),
+				&quote! { ::std::string::ToString::to_string(&value) },
+			)),
+		),
+		(Some(FieldAttributes { key: Some(key), .. }), None) => {
+			(quote! { Self::#ident(value) }, Some(json(key, &quote! { value })))
+		}
+		(Some(_), None) => (quote! { Self::#ident(value) }, Some(quote! { ::axum::Json(value) })),
+		// Matches `A`, `A()` and `A {}`.
+		(None, body) => (quote! { Self::#ident { .. } }, body),
+	};
+
+	let answer = body.map_or_else(|| status_code.clone(), |body| quote! { (#status_code, #body) });
+	Ok(quote! { #pattern => ::axum::response::IntoResponse::into_response(#answer), })
 }
 
 struct FieldAttributes {
@@ -206,7 +229,7 @@ struct BodyAttribute {
 }
 
 impl Parse for BodyAttribute {
-	fn parse(input: syn::parse::ParseStream) -> Result<Self> {
+	fn parse(input: ParseStream) -> Result<Self> {
 		let first = input.parse::<LitStr>()?;
 		let mut second: Option<LitStr> = None;
 
@@ -229,6 +252,22 @@ impl Parse for BodyAttribute {
 	}
 }
 
+/// `NOT_FOUND` or `404`.
+fn parse_status_code(input: ParseStream) -> Result<TokenStream2> {
+	if !input.peek(LitInt) {
+		let name = input.parse::<Ident>()?;
+		return Ok(quote! { ::axum::http::StatusCode::#name });
+	}
+
+	let number = input.parse::<LitInt>()?;
+	let code = number
+		.base10_parse::<u16>()
+		.ok()
+		.filter(|code| (100..1000).contains(code))
+		.ok_or_else(|| Error::new_spanned(&number, "A status code is a number from 100 to 999"))?;
+	Ok(quote! { ::axum::http::StatusCode::from_u16(#code).expect("checked by EnumIntoResponse") })
+}
+
 fn parse_attributes(ident: &Ident, attributes: &Vec<Attribute>) -> Result<VariantAttributes> {
 	if attributes.is_empty() {
 		return Err(Error::new_spanned(
@@ -247,7 +286,7 @@ fn parse_attributes(ident: &Ident, attributes: &Vec<Attribute>) -> Result<Varian
 
 		match iden.to_string().as_str() {
 			"status_code" => {
-				status_code = Some(attribute.meta.require_list()?.tokens.clone());
+				status_code = Some(attribute.parse_args_with(parse_status_code)?);
 			}
 
 			"body" => {

@@ -1,7 +1,8 @@
 [package]
 name = "axum-enum-response"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
+rust-version = "1.71"
 description = "Easily create axum::http::Response's from Enums!"
 license = "MIT OR Apache-2.0"
 documentation = "https://docs.rs/axum-enum-response"
@@ -18,7 +19,7 @@ quote = "1.0.35"
 syn = "2.0.51"
 
 [dev-dependencies]
-axum = "0.7.4"
+axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
 serde = { version = "1.0.197", features = ["derive"] }
