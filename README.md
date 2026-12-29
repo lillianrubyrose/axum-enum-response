@@ -20,6 +20,7 @@ enum ErrorResponse {
 	NotUtf8(#[from] std::string::FromUtf8Error), // 400, body = {"error": FromUtf8Error::to_string()}
 	#[status_code(INTERNAL_SERVER_ERROR)]
 	#[body("something went wrong")]
+	#[log]
 	Io(#[from] std::io::Error), // 500, body = {"error": "something went wrong"}
 	#[status_code(INTERNAL_SERVER_ERROR)]
 	InternalServerError(#[key("awwa")] String), // 500, body = {"awwa": STRING}
@@ -27,7 +28,8 @@ enum ErrorResponse {
 ```
 
 `#[from]` shows the text of the error to whoever made the request. For errors that aren't meant for them, such as those of a
-database, add a `#[body]`: it replaces the text.
+database, add a `#[body]`: it replaces the text. `#[log]` tells you instead, with `tracing::error!` and the `Debug` output of the
+field. It needs `tracing` in your own dependencies.
 
 You can also use any struct that implements `serde::Serialize` as a field like this:
 ```rust

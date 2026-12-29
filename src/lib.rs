@@ -18,6 +18,7 @@
 //!     NotUtf8(#[from] std::string::FromUtf8Error), // 400, body = {"error": FromUtf8Error::to_string()}
 //!     #[status_code(INTERNAL_SERVER_ERROR)]
 //!     #[body("something went wrong")]
+//!     #[log]
 //!     Io(#[from] std::io::Error), // 500, body = {"error": "something went wrong"}
 //!     #[status_code(INTERNAL_SERVER_ERROR)]
 //!     InternalServerError(#[key("awwa")] String), // 500, body = {"awwa": STRING}
@@ -25,7 +26,8 @@
 //! ```
 //!
 //! `#[from]` shows the text of the error to whoever made the request. For errors that aren't meant for them, such as those of a
-//! database, add a `#[body]`: it replaces the text.
+//! database, add a `#[body]`: it replaces the text. `#[log]` tells you instead, with `tracing::error!` and the `Debug` output of the
+//! field. It needs `tracing` in your own dependencies.
 //!
 //! You can also use any struct that implements `serde::Serialize` as a field like this:
 //! ```rust
@@ -52,7 +54,7 @@ use syn::{
 
 type TokenStream2 = proc_macro2::TokenStream;
 
-#[proc_macro_derive(EnumIntoResponse, attributes(status_code, body, key, from))]
+#[proc_macro_derive(EnumIntoResponse, attributes(status_code, body, log, key, from))]
 pub fn enum_into_response(input: TokenStream) -> TokenStream {
 	let input = parse_macro_input!(input as DeriveInput);
 	match impl_enum_into_response(input) {
@@ -77,9 +79,9 @@ fn impl_enum_into_response(input: DeriveInput) -> Result<TokenStream> {
 		.map(|variant| {
 			let ident = &variant.ident;
 			let field = parse_field_attributes(&variant.fields)?;
-			let VariantAttributes { status_code, body } = parse_attributes(ident, &variant.attrs)?;
+			let attributes = parse_attributes(ident, &variant.attrs)?;
 
-			let match_branch = match_branch(variant, &status_code, field.as_ref(), body.as_ref())?;
+			let match_branch = match_branch(&enum_name, variant, field.as_ref(), &attributes)?;
 			let from_impl = field.and_then(|field| field.from_ty).map(|ty| {
 				quote! {
 					impl #impl_generics ::core::convert::From<#ty> for #enum_name #ty_generics #where_clause {
@@ -119,17 +121,26 @@ fn impl_enum_into_response(input: DeriveInput) -> Result<TokenStream> {
 
 /// What a variant answers. A `#[body]` wins over whatever the field holds.
 fn match_branch(
+	enum_name: &Ident,
 	variant: &Variant,
-	status_code: &TokenStream2,
 	field: Option<&FieldAttributes>,
-	body: Option<&BodyAttribute>,
+	VariantAttributes {
+		status_code,
+		body,
+		is_logged,
+	}: &VariantAttributes,
 ) -> Result<TokenStream2> {
 	let ident = &variant.ident;
+	let log = is_logged.then(|| {
+		let name = format!("{enum_name}::{ident}");
+		let error = field.map(|_| quote! { error = ?value, });
+		quote! { ::tracing::error!(#error #name); }
+	});
 	let json = |key: &TokenStream2, value: &TokenStream2| {
 		quote! { ::axum::Json(::std::collections::HashMap::from([(#key, #value)])) }
 	};
 	let error_key = quote! { "error" };
-	let fixed = body.map(|BodyAttribute { key, value }| {
+	let fixed = body.as_ref().map(|BodyAttribute { key, value }| {
 		let key = key.as_ref().map_or_else(|| error_key.clone(), |key| quote! { #key });
 		json(&key, &quote! { #value })
 	});
@@ -141,8 +152,7 @@ fn match_branch(
 				"'body' replaces the field in the response, so 'key' does nothing. Remove one of them.",
 			));
 		}
-		// Binding the field keeps rustc from calling it unused.
-		(Some(_), Some(fixed)) => (quote! { Self::#ident(_value) }, Some(fixed)),
+		(Some(_), Some(fixed)) => (quote! { Self::#ident(value) }, Some(fixed)),
 		(Some(FieldAttributes { key, from_ty: Some(_) }), None) => (
 			quote! { Self::#ident(value) },
 			Some(json(
@@ -158,8 +168,16 @@ fn match_branch(
 		(None, body) => (quote! { Self::#ident { .. } }, body),
 	};
 
+	// Without a use of it, rustc would call the field of a `#[body]` unused.
+	let used = field.map(|_| quote! { let _ = &value; });
 	let answer = body.map_or_else(|| status_code.clone(), |body| quote! { (#status_code, #body) });
-	Ok(quote! { #pattern => ::axum::response::IntoResponse::into_response(#answer), })
+	Ok(quote! {
+		#pattern => {
+			#used
+			#log
+			::axum::response::IntoResponse::into_response(#answer)
+		}
+	})
 }
 
 struct FieldAttributes {
@@ -221,6 +239,7 @@ fn parse_field_attributes(fields: &syn::Fields) -> Result<Option<FieldAttributes
 struct VariantAttributes {
 	status_code: TokenStream2,
 	body: Option<BodyAttribute>,
+	is_logged: bool,
 }
 
 struct BodyAttribute {
@@ -278,6 +297,7 @@ fn parse_attributes(ident: &Ident, attributes: &Vec<Attribute>) -> Result<Varian
 
 	let mut status_code = None;
 	let mut body = None;
+	let mut is_logged = false;
 
 	for attribute in attributes {
 		let Some(iden) = attribute.path().get_ident() else {
@@ -293,6 +313,11 @@ fn parse_attributes(ident: &Ident, attributes: &Vec<Attribute>) -> Result<Varian
 				body = Some(attribute.meta.require_list()?.parse_args::<BodyAttribute>()?);
 			}
 
+			"log" => {
+				attribute.meta.require_path_only()?;
+				is_logged = true;
+			}
+
 			_ => {}
 		}
 	}
@@ -301,5 +326,9 @@ fn parse_attributes(ident: &Ident, attributes: &Vec<Attribute>) -> Result<Varian
 		return Err(Error::new_spanned(ident, "'status_code' attribute must be specified"));
 	};
 
-	Ok(VariantAttributes { status_code, body })
+	Ok(VariantAttributes {
+		status_code,
+		body,
+		is_logged,
+	})
 }
