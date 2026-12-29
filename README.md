@@ -44,3 +44,9 @@ enum ErrorResponse {
 	BadRequest(SomeData), // 400, body = {"meow": STRING}
 }
 ```
+
+## Where it lives
+
+The main repository is [vcs.peoni.es/puppy/axum-enum-response](https://vcs.peoni.es/puppy/axum-enum-response), and
+[github.com/lillianrubyrose/axum-enum-response](https://github.com/lillianrubyrose/axum-enum-response) is a mirror of it. Found a bug, or want something?
+[Open an issue on GitHub](https://github.com/lillianrubyrose/axum-enum-response/issues).
